@@ -9,7 +9,6 @@ const createPolicy = async (req, res) => {
   try {
     const { customerName, number, registrationNumber, policyNumber, policyStartDate, policyEndDate, vehicleType, premium } = req.body
 
-    // Enforce: policy start date must be in current month
     const startDate = new Date(policyStartDate)
     const now = new Date()
     if (startDate.getMonth() !== now.getMonth() || startDate.getFullYear() !== now.getFullYear()) {
@@ -20,16 +19,13 @@ const createPolicy = async (req, res) => {
     if (existing) return res.status(409).json({ success: false, message: 'Policy number already exists' })
 
     const policy = await Policy.create({ customerName, number, registrationNumber, policyNumber, policyStartDate, policyEndDate, vehicleType, premium })
-
     appendToGoogleSheet(policy).catch(err => console.error('Sheet sync failed:', err))
-
     return res.status(201).json({ success: true, message: 'Policy saved successfully', data: policy })
   } catch (error) {
     if (error.name === 'ValidationError') {
       const messages = Object.values(error.errors).map(e => e.message)
       return res.status(400).json({ success: false, message: messages[0] })
     }
-    console.error('createPolicy error:', error)
     return res.status(500).json({ success: false, message: 'Server error' })
   }
 }
@@ -37,11 +33,13 @@ const createPolicy = async (req, res) => {
 // ─── GET ALL POLICIES ─────────────────────────────────────────────────────────
 const getAllPolicies = async (req, res) => {
   try {
-    const { page = 1, limit = 20, vehicleType, search, sortBy = 'createdAt', order = 'desc', month, year } = req.query
+    const { page = 1, limit = 20, vehicleType, search, sortBy = 'createdAt', order = 'desc', month, year, all } = req.query
     const filter = {}
+    if (!all) {
+      if (month) filter.entryMonth = Number(month)
+      if (year) filter.entryYear = Number(year)
+    }
     if (vehicleType) filter.vehicleType = vehicleType
-    if (month) filter.entryMonth = Number(month)
-    if (year) filter.entryYear = Number(year)
     if (search) {
       filter.$or = [
         { customerName: { $regex: search, $options: 'i' } },
@@ -72,12 +70,30 @@ const getPolicyById = async (req, res) => {
   }
 }
 
-// ─── UPDATE POLICY (admin only — no delete allowed for users) ─────────────────
+// ─── UPDATE POLICY (admin only) ───────────────────────────────────────────────
 const updatePolicy = async (req, res) => {
   try {
     const policy = await Policy.findByIdAndUpdate(req.params.id, req.body, { new: true, runValidators: true })
     if (!policy) return res.status(404).json({ success: false, message: 'Policy not found' })
     return res.status(200).json({ success: true, message: 'Policy updated', data: policy })
+  } catch {
+    return res.status(500).json({ success: false, message: 'Server error' })
+  }
+}
+
+// ─── UPDATE COMMISSION (admin only) ───────────────────────────────────────────
+const updateCommission = async (req, res) => {
+  try {
+    const { commission } = req.body
+    if (commission === undefined || commission === null || commission === '')
+      return res.status(400).json({ success: false, message: 'Commission amount is required' })
+    const policy = await Policy.findByIdAndUpdate(
+      req.params.id,
+      { commission: Number(commission) },
+      { new: true }
+    )
+    if (!policy) return res.status(404).json({ success: false, message: 'Policy not found' })
+    return res.status(200).json({ success: true, message: 'Commission updated', data: policy })
   } catch {
     return res.status(500).json({ success: false, message: 'Server error' })
   }
@@ -94,33 +110,32 @@ const deletePolicy = async (req, res) => {
   }
 }
 
-// ─── EXPIRING SOON (within 15 days) ──────────────────────────────────────────
+// ─── EXPIRING SOON ────────────────────────────────────────────────────────────
 const getExpiringPolicies = async (req, res) => {
   try {
     const today = new Date(); today.setHours(0,0,0,0)
     const in15 = new Date(today); in15.setDate(today.getDate() + 15)
-    const policies = await Policy.find({
-      policyEndDate: { $gte: today, $lte: in15 }
-    }).sort({ policyEndDate: 1 })
+    const policies = await Policy.find({ policyEndDate: { $gte: today, $lte: in15 } }).sort({ policyEndDate: 1 })
     return res.status(200).json({ success: true, count: policies.length, data: policies })
   } catch {
     return res.status(500).json({ success: false, message: 'Server error' })
   }
 }
 
-// ─── EXPORT TO EXCEL (month-wise) ─────────────────────────────────────────────
+// ─── EXPORT EXCEL (admin only, month-wise) ────────────────────────────────────
 const exportToExcel = async (req, res) => {
   try {
     const now = new Date()
     const month = Number(req.query.month) || (now.getMonth() + 1)
     const year = Number(req.query.year) || now.getFullYear()
+    const all = req.query.all
     const vehicleType = req.query.vehicleType
 
-    const filter = { entryMonth: month, entryYear: year }
+    const filter = all ? {} : { entryMonth: month, entryYear: year }
     if (vehicleType) filter.vehicleType = vehicleType
 
     const policies = await Policy.find(filter).sort({ createdAt: -1 })
-    if (policies.length === 0) return res.status(404).json({ success: false, message: 'No data to export for this month' })
+    if (policies.length === 0) return res.status(404).json({ success: false, message: 'No data to export' })
 
     const formatDate = d => d ? new Date(d).toLocaleDateString('en-IN') : ''
 
@@ -134,24 +149,24 @@ const exportToExcel = async (req, res) => {
       'Policy End Date': formatDate(p.policyEndDate),
       'Vehicle Type': p.vehicleType,
       'Premium (₹)': p.premium,
+      'Commission (₹)': p.commission ?? '',
       'Date Added': formatDate(p.createdAt),
     }))
 
     const workbook = XLSX.utils.book_new()
     const worksheet = XLSX.utils.json_to_sheet(excelData)
     worksheet['!cols'] = [
-      {wch:6},{wch:25},{wch:15},{wch:18},{wch:18},{wch:16},{wch:16},{wch:14},{wch:14},{wch:15}
+      {wch:6},{wch:25},{wch:15},{wch:18},{wch:18},{wch:16},{wch:16},{wch:14},{wch:14},{wch:14},{wch:15}
     ]
-    XLSX.utils.book_append_sheet(workbook, worksheet, `${MONTH_NAMES[month-1]} ${year}`)
-
+    const sheetName = all ? 'All Policies' : `${MONTH_NAMES[month-1]} ${year}`
+    XLSX.utils.book_append_sheet(workbook, worksheet, sheetName)
     const buffer = XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' })
-    const filename = `policies_${MONTH_NAMES[month-1]}_${year}.xlsx`
+    const filename = all ? `policies_all.xlsx` : `policies_${MONTH_NAMES[month-1]}_${year}.xlsx`
 
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`)
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
     return res.send(buffer)
   } catch (error) {
-    console.error('exportToExcel error:', error)
     return res.status(500).json({ success: false, message: 'Export failed' })
   }
 }
@@ -170,8 +185,16 @@ const getStats = async (req, res) => {
       { $match: { entryMonth: currentMonth, entryYear: currentYear } },
       { $group: { _id: null, total: { $sum: '$premium' } } }
     ])
+    const totalCommissionAgg = await Policy.aggregate([
+      { $match: { commission: { $ne: null } } },
+      { $group: { _id: null, total: { $sum: '$commission' } } }
+    ])
+    const thisMonthCommissionAgg = await Policy.aggregate([
+      { $match: { entryMonth: currentMonth, entryYear: currentYear, commission: { $ne: null } } },
+      { $group: { _id: null, total: { $sum: '$commission' } } }
+    ])
     const byVehicleType = await Policy.aggregate([
-      { $group: { _id: '$vehicleType', count: { $sum: 1 }, totalPremium: { $sum: '$premium' } } },
+      { $group: { _id: '$vehicleType', count: { $sum: 1 }, totalPremium: { $sum: '$premium' }, totalCommission: { $sum: { $ifNull: ['$commission', 0] } } } },
       { $sort: { count: -1 } }
     ])
 
@@ -179,34 +202,22 @@ const getStats = async (req, res) => {
     const in15 = new Date(today); in15.setDate(today.getDate() + 15)
     const expiringSoon = await Policy.countDocuments({ policyEndDate: { $gte: today, $lte: in15 } })
 
-    // Monthly breakdown for last 6 months
-    const monthlyData = []
-    for (let i = 5; i >= 0; i--) {
-      const d = new Date(now.getFullYear(), now.getMonth() - i, 1)
-      const m = d.getMonth() + 1; const y = d.getFullYear()
-      const count = await Policy.countDocuments({ entryMonth: m, entryYear: y })
-      const premAgg = await Policy.aggregate([
-        { $match: { entryMonth: m, entryYear: y } },
-        { $group: { _id: null, total: { $sum: '$premium' } } }
-      ])
-      monthlyData.push({ month: MONTH_NAMES[m-1].slice(0,3), year: y, count, premium: premAgg[0]?.total || 0 })
-    }
-
     return res.status(200).json({
       success: true,
       data: {
         totalPolicies, thisMonthCount,
         totalPremium: totalPremiumAgg[0]?.total || 0,
         thisMonthPremium: thisMonthPremiumAgg[0]?.total || 0,
-        byVehicleType, expiringSoon, monthlyData,
+        totalCommission: totalCommissionAgg[0]?.total || 0,
+        thisMonthCommission: thisMonthCommissionAgg[0]?.total || 0,
+        byVehicleType, expiringSoon,
         currentMonth, currentYear,
         currentMonthName: MONTH_NAMES[currentMonth - 1],
       }
     })
   } catch (error) {
-    console.error('getStats error:', error)
     return res.status(500).json({ success: false, message: 'Server error' })
   }
 }
 
-module.exports = { createPolicy, getAllPolicies, getPolicyById, updatePolicy, deletePolicy, exportToExcel, getStats, getExpiringPolicies }
+module.exports = { createPolicy, getAllPolicies, getPolicyById, updatePolicy, updateCommission, deletePolicy, exportToExcel, getStats, getExpiringPolicies }

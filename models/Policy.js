@@ -13,14 +13,13 @@ const policySchema = new mongoose.Schema(
       enum: { values: ['TW', 'CAR', 'GCV', 'PCV', 'MISC'], message: 'Invalid vehicle type' },
     },
     premium: { type: Number, required: true, min: 0 },
-    // Month/year tracking for monthly Excel grouping
-    entryMonth: { type: Number }, // 1-12
+    commission: { type: Number, default: null }, // admin-only field
+    entryMonth: { type: Number },
     entryYear: { type: Number },
   },
   { timestamps: true }
 )
 
-// Auto-set entryMonth and entryYear before saving
 policySchema.pre('save', function (next) {
   const now = new Date()
   this.entryMonth = now.getMonth() + 1
