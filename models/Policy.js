@@ -27,7 +27,6 @@ policySchema.pre('save', function (next) {
   next()
 })
 
-policySchema.index({ policyNumber: 1 })
 policySchema.index({ registrationNumber: 1 })
 policySchema.index({ entryMonth: 1, entryYear: 1 })
 policySchema.index({ policyEndDate: 1 })
